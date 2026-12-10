@@ -80,8 +80,18 @@
             <button id="print">Print route</button>
             <div id="gmaps-links"></div>
             <button id="gpx">Download GPX</button>
+            <button id="session-export" title="Save as a file to open on another device">Export session</button>
           </div>
           <p id="route-ref" class="route-ref"></p>
+        </section>
+        <section id="sessions" class="sessions">
+          <div class="section-head">
+            <h2>Recent sessions</h2>
+            <button id="session-import" class="link">Open a file…</button>
+          </div>
+          <p id="session-empty" class="hint">Your stops, pins and routes are saved here as you work.</p>
+          <ul id="session-list" class="session-list"></ul>
+          <input type="file" id="session-file" accept="application/json,.json" hidden />
         </section>
       </aside>
       <main class="map-wrap">

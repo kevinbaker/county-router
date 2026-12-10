@@ -6,6 +6,15 @@ import { layers, namedFlavor } from "@protomaps/basemaps";
 import { Protocol } from "pmtiles";
 import "./style.css";
 import { startDrive } from "./drive";
+import {
+  currentSessionId,
+  deleteSession,
+  listSessions,
+  loadSession,
+  newSessionId,
+  saveSession,
+  setCurrentSessionId,
+} from "./sessions";
 
 // Vite moves MapLibre's worker when bundling; point MapLibre at the bundled copy.
 maplibregl.setWorkerUrl(workerUrl);
@@ -84,6 +93,8 @@ let visits: Visit[] = [];
 let current: Stop | null = null;
 let county: GeoJSON.Polygon[] = [];
 let region: GeoJSON.Polygon[] = [];
+/** The saved session the stops on screen belong to; a new one starts with the next Find. */
+let sessionId: string | null = currentSessionId();
 
 // ---------------------------------------------------------------- map
 
@@ -117,18 +128,22 @@ const map = new maplibregl.Map({
 map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
 
 map.on("load", async () => {
-  const [gj, regionGj] = await Promise.all([
-    fetch("/api/boundary").then((r) => r.json()),
-    fetch("/api/region").then((r) => r.json()),
-  ]);
-  county = polygons(gj);
-  region = polygons(regionGj);
-  // The area stops can be in, faintly; Collin itself on top.
-  map.addSource("region", { type: "geojson", data: regionGj });
-  map.addLayer({ id: "region-line", type: "line", source: "region", paint: { "line-color": "#64748b", "line-width": 1, "line-opacity": 0.5, "line-dasharray": [2, 3] } });
-  map.addSource("county", { type: "geojson", data: gj });
-  map.addLayer({ id: "county-fill", type: "fill", source: "county", paint: { "fill-color": "#2563eb", "fill-opacity": 0.04 } });
-  map.addLayer({ id: "county-line", type: "line", source: "county", paint: { "line-color": "#2563eb", "line-width": 1.5, "line-dasharray": [3, 2] } });
+  try {
+    const [gj, regionGj] = await Promise.all([
+      fetch("/api/boundary").then((r) => r.json()),
+      fetch("/api/region").then((r) => r.json()),
+    ]);
+    county = polygons(gj);
+    region = polygons(regionGj);
+    // The area stops can be in, faintly; Collin itself on top.
+    map.addSource("region", { type: "geojson", data: regionGj });
+    map.addLayer({ id: "region-line", type: "line", source: "region", paint: { "line-color": "#64748b", "line-width": 1, "line-opacity": 0.5, "line-dasharray": [2, 3] } });
+    map.addSource("county", { type: "geojson", data: gj });
+    map.addLayer({ id: "county-fill", type: "fill", source: "county", paint: { "fill-color": "#2563eb", "fill-opacity": 0.04 } });
+    map.addLayer({ id: "county-line", type: "line", source: "county", paint: { "line-color": "#2563eb", "line-width": 1.5, "line-dasharray": [3, 2] } });
+  } catch {
+    // Without the outlines the planner still works; a reopened session still needs the layers below.
+  }
 
   map.addSource("parcels", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
   map.addLayer({ id: "parcel-fill", type: "fill", source: "parcels", paint: { "fill-color": "#15803d", "fill-opacity": 0.1 } });
@@ -137,6 +152,12 @@ map.on("load", async () => {
   map.addSource("route", { type: "geojson", data: emptyLine() });
   map.addLayer({ id: "route-casing", type: "line", source: "route", layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#ffffff", "line-width": 8 } });
   map.addLayer({ id: "route-line", type: "line", source: "route", layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#1d4ed8", "line-width": 4.5 } });
+
+  // Back where the page was left: the parcel and route layers must exist first.
+  if (sessionId && !stops.length && !openSession(sessionId)) {
+    sessionId = null;
+    setCurrentSessionId(null);
+  }
 });
 
 map.on("click", (e) => {
@@ -150,6 +171,7 @@ map.on("click", (e) => {
   placing = null;
   map.getCanvas().style.cursor = "";
   renderReview();
+  persist();
 });
 
 function emptyLine(): GeoJSON.Feature<GeoJSON.LineString> {
@@ -203,6 +225,7 @@ $("find").addEventListener("click", async () => {
     show("review");
     renderReview();
     fitToStops(stops);
+    persist();
   } catch (e) {
     showError(err, `Could not look up stops: ${(e as Error).message}`);
   } finally {
@@ -312,11 +335,17 @@ function renderEndOptions() {
   sel.value = options.some((o) => o.value === prev) ? prev : (options.at(-1)?.value ?? "");
 }
 
-$("start").addEventListener("change", renderEndOptions);
+$("start").addEventListener("change", () => {
+  renderEndOptions();
+  persist();
+});
 // Picking an end stop means ending there.
 $("end").addEventListener("change", () => {
   document.querySelector<HTMLInputElement>('input[name="finish"][value="end"]')!.checked = true;
+  persist();
 });
+for (const r of document.querySelectorAll<HTMLInputElement>('input[name="finish"]')) r.addEventListener("change", persist);
+$("dwell").addEventListener("change", persist);
 
 function placeMarker(s: Stop, label: string, cls: string) {
   if (!s.location) {
@@ -340,12 +369,12 @@ function placeMarker(s: Stop, label: string, cls: string) {
       s.route_location = null;
       s.in_county = inCounty(s.location);
       s.in_area = inRegion(s.location);
-  s.in_area = inRegion(s.location);
       if (plan) {
         clearRoute();
         show("review");
       }
       renderReview();
+      persist();
     });
   }
   s.marker.setLngLat([s.location.lon, s.location.lat]);
@@ -383,6 +412,7 @@ $("solve").addEventListener("click", async () => {
     });
     plan = { start, ordered: result.order.map((i) => others[i]), finish, end, dwellMin, result };
     renderPlan();
+    persist();
   } catch (e) {
     showError(err, `Could not plan the route: ${(e as Error).message}`);
   } finally {
@@ -497,6 +527,7 @@ $("edit").addEventListener("click", () => {
   clearRoute();
   show("review");
   renderReview();
+  persist();
 });
 
 // ---------------------------------------------------------------- exports
@@ -717,11 +748,15 @@ function resetConfirm() {
   btn.textContent = "Start over";
 }
 
+/** Leaves the current session saved in the recent list; the next Find starts a new one. */
 function startOver() {
   clearRoute();
   clearMarkers();
   stops = [];
   placing = null;
+  sessionId = null;
+  setCurrentSessionId(null);
+  renderSessions();
   map.getCanvas().style.cursor = "";
   (map.getSource("parcels") as GeoJSONSource | undefined)?.setData({ type: "FeatureCollection", features: [] });
   $("stop-list").innerHTML = "";
@@ -733,6 +768,220 @@ function startOver() {
   if (window.matchMedia("(max-width: 760px)").matches) window.scrollTo({ top: 0 });
   else $<HTMLTextAreaElement>("addresses").focus();
 }
+
+// ---------------------------------------------------------------- saved sessions
+
+type SavedStop = GeocodeResult & { moved: boolean };
+
+/** Everything needed to put the planner back as it was. Stops are referred to by index. */
+type SavedSession = {
+  stops: SavedStop[];
+  start: number | null;
+  finish: Finish;
+  end: number | null;
+  dwell: number;
+  plan: { start: number; ordered: number[]; finish: Finish; end: number | null; dwellMin: number; result: SolveResponse } | null;
+};
+
+/** Marks an exported file, so importing something else fails clearly. */
+const SESSION_FILE = "county-router-session";
+
+function snapshot(): SavedSession {
+  const idx = (v: string) => (v === "" ? null : Number(v));
+  return {
+    stops: stops.map(({ marker: _, ...s }) => s),
+    start: idx($<HTMLSelectElement>("start").value),
+    finish: (document.querySelector<HTMLInputElement>('input[name="finish"]:checked')?.value ?? "start") as Finish,
+    end: idx($<HTMLSelectElement>("end").value),
+    dwell: Math.max(0, Number($<HTMLInputElement>("dwell").value) || 0),
+    plan: plan && {
+      start: stops.indexOf(plan.start),
+      ordered: plan.ordered.map((s) => stops.indexOf(s)),
+      finish: plan.finish,
+      end: plan.end ? stops.indexOf(plan.end) : null,
+      dwellMin: plan.dwellMin,
+      result: plan.result,
+    },
+  };
+}
+
+function sessionName(list: { input: string; matched: string | null; source: string | null }[]): string {
+  const first = list[0] ? (list[0].source === "cad" && list[0].matched ? list[0].matched : list[0].input) : "Empty";
+  return list.length > 1 ? `${first} + ${list.length - 1} more` : first;
+}
+
+/** Saves what's on screen to the current session, starting one if needed. */
+function persist() {
+  if (!stops.length) return;
+  sessionId ??= newSessionId();
+  setCurrentSessionId(sessionId);
+  saveSession(
+    { id: sessionId, name: sessionName(stops), updated: Date.now(), stops: stops.length, routed: plan !== null },
+    snapshot(),
+  );
+  renderSessions();
+}
+
+function validSession(d: unknown): d is SavedSession {
+  const s = d as SavedSession | null;
+  return !!s && Array.isArray(s.stops) && s.stops.length > 0 && s.stops.every((x) => x && typeof x.input === "string");
+}
+
+/** Puts a saved session on screen. False if it is missing or unreadable. */
+function openSession(id: string): boolean {
+  const data = loadSession(id);
+  if (!validSession(data)) return false;
+
+  clearRoute();
+  clearMarkers();
+  placing = null;
+  map.getCanvas().style.cursor = "";
+  // An imported file may come from an older version: fill in what the checks rely on.
+  stops = data.stops.map((s) => ({
+    ...s,
+    location: s.location ?? null,
+    route_location: s.route_location ?? null,
+    parcel: s.parcel ?? null,
+    in_area: s.in_area ?? true,
+    moved: !!s.moved,
+  }));
+  sessionId = id;
+  setCurrentSessionId(id);
+
+  $<HTMLTextAreaElement>("addresses").value = stops.map((s) => s.input).join("\n");
+  for (const e of ["input-error", "solve-error"]) $(e).hidden = true;
+  show("review");
+  renderReview();
+  if (data.start !== null) $<HTMLSelectElement>("start").value = String(data.start);
+  renderEndOptions();
+  if (data.end !== null) $<HTMLSelectElement>("end").value = String(data.end);
+  const finish = document.querySelector<HTMLInputElement>(`input[name="finish"][value="${data.finish}"]`);
+  if (finish) finish.checked = true;
+  $<HTMLInputElement>("dwell").value = String(data.dwell ?? 5);
+
+  const p = data.plan;
+  const at = (i: number) => (Number.isInteger(i) ? stops[i] : undefined);
+  if (p && at(p.start) && p.ordered.every(at) && (p.end === null || at(p.end)) && p.result?.geometry) {
+    plan = {
+      start: at(p.start)!,
+      ordered: p.ordered.map((i) => at(i)!),
+      finish: p.finish,
+      end: p.end === null ? null : at(p.end)!,
+      dwellMin: p.dwellMin,
+      result: p.result,
+    };
+    renderPlan();
+  } else {
+    fitToStops(stops);
+  }
+  renderSessions();
+  return true;
+}
+
+function renderSessions() {
+  const list = listSessions();
+  $("session-empty").hidden = list.length > 0;
+  $("session-list").innerHTML = list
+    .map((s) => {
+      const here = s.id === sessionId;
+      return `<li data-id="${esc(s.id)}"${here ? ' class="current"' : ""}>
+        <div class="body">
+          <div class="addr">${esc(s.name)}</div>
+          <span class="muted">${esc(when(s.updated))} · ${s.stops} stop${s.stops === 1 ? "" : "s"}${s.routed ? " · routed" : ""}</span>
+        </div>
+        <div class="session-actions">
+          ${here ? '<span class="chip note">Open now</span>' : '<button data-act="open">Open</button>'}
+          <button data-act="export" title="Save as a file to open on another device">Export</button>
+          <button data-act="delete">Delete</button>
+        </div>
+      </li>`;
+    })
+    .join("");
+}
+
+/** "Today 3:40 PM", or the date for older sessions. */
+function when(ms: number): string {
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  if (d.toDateString() === new Date().toDateString()) return `Today ${time}`;
+  const sameYear = d.getFullYear() === new Date().getFullYear();
+  return `${d.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) })} ${time}`;
+}
+
+$("session-list").addEventListener("click", (e) => {
+  const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-act]");
+  const id = btn?.closest<HTMLElement>("li[data-id]")?.dataset.id;
+  if (!btn || !id) return;
+  if (btn.dataset.act === "open") {
+    if (!openSession(id)) {
+      deleteSession(id);
+      renderSessions();
+    }
+  } else if (btn.dataset.act === "export") {
+    exportSession(id);
+  } else if (btn.dataset.act === "delete") {
+    // Deleting can't be undone, so the first click asks and the second deletes.
+    if (!btn.classList.contains("confirm")) {
+      btn.classList.add("confirm");
+      btn.textContent = "Delete?";
+      window.setTimeout(() => {
+        btn.classList.remove("confirm");
+        btn.textContent = "Delete";
+      }, 4000);
+      return;
+    }
+    deleteSession(id);
+    if (id === sessionId) startOver();
+    else renderSessions();
+  }
+});
+
+function exportSession(id: string | null) {
+  const data = id && loadSession(id);
+  if (!validSession(data)) return;
+  const meta = listSessions().find((s) => s.id === id);
+  const file = { app: SESSION_FILE, version: 1, name: meta?.name ?? sessionName(data.stops), saved: new Date().toISOString(), ...data };
+  const now = new Date();
+  const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(file)], { type: "application/json" }));
+  a.download = `route-session-${date}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+$("session-export").addEventListener("click", () => exportSession(sessionId));
+$("session-import").addEventListener("click", () => $<HTMLInputElement>("session-file").click());
+
+$("session-file").addEventListener("change", async () => {
+  const input = $<HTMLInputElement>("session-file");
+  const f = input.files?.[0];
+  input.value = "";
+  if (!f) return;
+  const err = $("input-error");
+  err.hidden = true;
+  let data: unknown;
+  try {
+    data = JSON.parse(await f.text());
+  } catch {
+    return showError(err, `${f.name} is not a session file.`);
+  }
+  const d = data as { app?: string } & SavedSession;
+  if (d?.app !== SESSION_FILE || !validSession(d)) return showError(err, `${f.name} is not a session file.`);
+  const session: SavedSession = {
+    stops: d.stops,
+    start: d.start ?? null,
+    finish: d.finish ?? "start",
+    end: d.end ?? null,
+    dwell: d.dwell ?? 5,
+    plan: d.plan ?? null,
+  };
+  const id = newSessionId();
+  saveSession({ id, name: sessionName(session.stops), updated: Date.now(), stops: session.stops.length, routed: session.plan !== null }, session);
+  if (!openSession(id)) showError(err, `Could not open ${f.name}.`);
+});
+
+renderSessions();
 
 // ---------------------------------------------------------------- helpers
 
